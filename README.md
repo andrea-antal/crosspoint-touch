@@ -1,6 +1,17 @@
 # Crosspoint Touch
 
-**A faster, easier Library for the Xteink X4 Pro.** This is my personal fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) 2.1.0, the open-source e-reader firmware. I wanted to find a book with one tap, without long presses or tiny letters.
+**A faster, easier Library for the Xteink X4 Pro.** This is my personal fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) 2.1.0, the open-source e-reader firmware.
+
+I have a large digital library, and was frustrated with the library view only showing less than 10 titles in one screen on a small device like the Xteink X4 Pro. Initially I first tried to use smaller text, which gained me a whole extra title on the screen.
+
+Well then, a redesign it is!
+
+I knew what I wanted:
+
+- Default library view would be by Title, not Recents (as in the UI, the most recent book was one click before library view anyway)
+- I _hated_ the long press to search by letter on stock Crosspoint Reader. I don't mind a long press on a mobile screen with haptic feedback, but a long press on an e-ink screen was not my jam. So I wanted a quick tap to get to a smaller section of titles, sorted by letter. I recognize this is useful for English, but not so much for non Latin-alphabet based languages.
+- I was missing view by cover, so I decided 4 per screen in the Library > Recent tab was most fitting
+- Since I have a sizeable library, I also added a 'Surprise Me' feature to display a random selection, and allow the decisions to either open the surprise option or to roll for another. I'm enjoying this one a lot.
 
 | Jump to a section | Browse by cover | Get a surprise |
 |:---:|:---:|:---:|
