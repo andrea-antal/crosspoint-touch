@@ -709,3 +709,15 @@ TEST_F(LibraryBuilderTest, SortAllocationFailureProducesValidDegradedIndex) {
   ASSERT_TRUE(index.open(INDEX));
   EXPECT_EQ(index.bookCount(), 513);
 }
+
+// USB Drive marks the index before the host takes the card; the book arrives afterwards.
+TEST_F(LibraryBuilderTest, DirtyMarkerLastsUntilTheRebuildThatAddsTheNewBook) {
+  initial();
+  EXPECT_FALSE(isLibraryIndexDirty());
+  markLibraryIndexDirty();
+  fake::add("/usb.epub");
+  EXPECT_TRUE(isLibraryIndexDirty());
+  ASSERT_TRUE(buildLibraryIndex("/", stats, true));
+  EXPECT_EQ(stats.added, 1u);
+  EXPECT_FALSE(isLibraryIndexDirty());
+}
