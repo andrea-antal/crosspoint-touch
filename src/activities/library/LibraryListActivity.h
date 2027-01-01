@@ -1,8 +1,12 @@
 #pragma once
 
 #include <LibraryIndexFile.h>
+#include <PageTabs.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,6 +14,7 @@
 #include "RecentBooksStore.h"
 #include "activities/UiTabListActivity.h"
 #include "components/OptionPopup.h"
+#include "components/HomeCoverCache.h"
 
 // One Library screen: every indexed book on the card shown by recency, title,
 // or author. The Recent shelf orders by file modification time (when a book
@@ -43,7 +48,10 @@ class LibraryListActivity final : public UiTabListActivity {
   void activateIndex(int index) override;
   void onRowLongPress(int index) override;
 #if FREEINK_CAP_TOUCH
-  bool canSwipeDelete(int index) const override { return !groupsCollapsed && index >= 0 && index < listCount(); }
+  // A cover has no row to slide open; its long-press menu deletes.
+  bool canSwipeDelete(int index) const override {
+    return !coverGridShown() && !groupsCollapsed && index >= 0 && index < listCount();
+  }
   void swipeDelete(int index) override;
 #endif
   int tabCount() const override;
@@ -61,17 +69,22 @@ class LibraryListActivity final : public UiTabListActivity {
   // OptionPopup is a self-contained modal: it owns rendering (and the button
   // hints) whenever it is up.
   void render(RenderLock&& lock) override;
+  void requestUpdate(bool immediate = false) override;
 
  private:
   // The screen's own actions, after the base's ACTION_ROW / ACTION_TAB.
   static constexpr freeink::ui::ActionId ACTION_SEARCH = ACTION_TAB_USER;
-  static constexpr freeink::ui::ActionId ACTION_REBUILD = ACTION_SEARCH + 1;
-  static constexpr freeink::ui::ActionId ACTION_BACK = ACTION_REBUILD + 1;
+  // The app holds 8 handlers and ignores any more; with the base's three, this list is full.
+  static constexpr freeink::ui::ActionId ACTION_BACK = ACTION_SEARCH + 1;
+  static constexpr freeink::ui::ActionId ACTION_PAGE = ACTION_BACK + 1;
+  static constexpr freeink::ui::ActionId ACTION_SURPRISE = ACTION_PAGE + 1;       // a random book, or another one
+  static constexpr freeink::ui::ActionId ACTION_SURPRISE_OPEN = ACTION_SURPRISE + 1;
 
   // Walk the card and write a fresh index. Blocking, with a popup: at ~70 books
   // it is well under a second, and it only runs when the index is missing or the
   // user asks.
   bool rebuildIndex();
+  bool openIndex();  // and keeps it in memory where the board has room
 
   // Input
   void openSelectedBook();
@@ -100,17 +113,19 @@ class LibraryListActivity final : public UiTabListActivity {
   // Staged back-out shared by Button::Back and the header back arrow.
   void handleBackAction();
   static void searchActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
-  static void rebuildActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  static void pageActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
   static void backActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
 
   // Data
   void applyFilter();
   int bookRowCount() const;
   int rowFor(int entry) const;
+  bool pathFor(int entry, std::string& path);
   // fileName, when asked for, is the on-card name the row's icon derives from
   // (the display title may come from metadata and carry no extension).
   bool rowTextFor(int entry, std::string& title, std::string& author, std::string* fileName = nullptr);
   uint32_t titleInitialFor(int entry);
+  uint32_t pageInitialFor(int entry);  // surname initial in author order
   bool buildGroupStarts();
   int groupForBook(int bookEntry) const;
   bool groupable() const;
@@ -119,6 +134,12 @@ class LibraryListActivity final : public UiTabListActivity {
   void buildHeader(UiScreen& screen);
   // Materializes ListItems and their strings for the visible window only.
   void buildRows(UiScreen& screen);
+  // Page buttons down the right edge of the Title and Author lists; they narrow the body.
+  void buildPageTabs(UiScreen& screen);
+  int16_t compactRowHeight(UiScreen& screen) const;
+  // The unfiltered Recent tab shows four covers a page instead of rows.
+  bool coverGridShown() const { return activeTabIndex == 0 && query.empty() && !degraded; }
+  void buildCoverGrid(UiScreen& screen);
   static void formatInitialHeading(uint32_t initial, std::string& out);
   void formatAuthorHeading(const std::string& author, std::string& out) const;
   void drawPositionReadout() const;
@@ -145,8 +166,8 @@ class LibraryListActivity final : public UiTabListActivity {
   void refreshOverlap();
 
   library::LibraryIndexFile index;
-  int activeTabIndex = 0;
-  library::SortOrder sortOrder = library::SortOrder::RecentDesc;
+  int activeTabIndex = 1;  // opens on Title
+  library::SortOrder sortOrder = library::SortOrder::TitleAsc;
   // One bit per tab; Recent starts descending (newest first).
   uint8_t descendingTabs = 1u << 0;
   // Set when the walk finished but the sort did not, so the screen can say the
@@ -171,6 +192,16 @@ class LibraryListActivity final : public UiTabListActivity {
   uint16_t groupCapacity = 0;
   uint16_t groupCount = 0;
   bool groupsCollapsed = false;
+
+  // Labels need a card read at both ends of every button, so they are kept
+  // until the list or its order changes. count 0 = no buttons.
+  library::PageTabs pageTabs;
+  std::string pageTabLabels[library::PageTabs::MAX];
+  int sectionPage[library::PageTabs::MAX] = {};  // page last seen in each section
+  bool sectionsShown = false;                     // buttons are on the current screen
+  int pageTabBooks = -1;
+  int pageTabRows = 0;
+  library::SortOrder pageTabOrder = library::SortOrder::TitleAsc;
   freeink::ui::ListNav expandedNav;
 
   // Visible-window row storage, reused across renders (buildRows). Bounded by
@@ -180,7 +211,49 @@ class LibraryListActivity final : public UiTabListActivity {
   std::vector<freeink::ui::ListItem> winItems;
   std::vector<std::string> winTitles;
   std::vector<std::string> winAuthors;
-  std::vector<std::string> winHeaders;
+
+  // Covers on the current grid page.
+  HomeCoverCache coverPainter;
+  std::string gridCovers[library::COVER_GRID_PAGE];
+  std::string gridPaths[library::COVER_GRID_PAGE];
+
+  // A page shows at once, with title covers standing in for covers not made yet.
+  // Those are then made one per render pass, so input waits for one at most;
+  // the page redraws when it is complete, and the next page is prepared.
+  int gridThumbHeight = 0;
+  bool gridPending[library::COVER_GRID_PAGE] = {};
+  std::vector<std::string> gridAhead;    // next page's books
+  std::atomic<bool> coverWork{false};    // covers left to make
+  std::atomic<bool> coverStep{false};    // the next render pass is for one of them...
+  std::atomic<bool> drawWanted{false};   // ...unless something also asked for a draw
+  uint32_t drawnVisit = 0;
+  void makeNextCover();
+
+  // Finished covers as drawn, so a page seen before needs no card access.
+  struct SavedCover {
+    std::string path;
+    size_t slot = 0;
+    bool inverted = false;
+    size_t bytes = 0;
+    HalMemory::PsramBuffer pixels;
+  };
+  static constexpr size_t SAVED_COVERS = 40;  // ten pages
+  std::array<SavedCover, SAVED_COVERS> savedCovers;
+  size_t nextSavedCover = 0;
+  const SavedCover* savedCover(size_t slot) const;
+  void paintGridCover(freeink::ui::Rect rect, size_t slot);
+  // Thumbnail file for a book, made when missing; empty when it has no cover.
+  std::string coverFileFor(const std::string& path, int height, const std::function<bool()>& beforeSlowWork);
+
+  // "Surprise me": one random book over the whole screen. Empty path = not shown.
+  std::string surprisePath;
+  std::string surpriseTitle;
+  std::string surpriseAuthor;
+  uint32_t surpriseWait = 0;  // which waiting line comes next
+  void surprise();
+  void buildSurprise(UiScreen& screen);
+  bool handleSurpriseInput();
+  int gridTop = 0;
 
   // Pinned overlay state: per store entry its RecentAsc row (0xFFFF when the
   // book is not in the index), and the current-direction rows to skip, sorted

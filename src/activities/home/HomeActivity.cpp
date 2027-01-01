@@ -27,6 +27,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookProgress.h"
+#include "util/GridCover.h"
 
 int HomeActivity::getMenuItemCount() const {
   int count = 4;  // File Browser, Library, File transfer, Settings
@@ -77,7 +78,8 @@ void HomeActivity::fillCoverGridFromLibrary() {
     index.close();
     GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
     library::BuildStats stats;
-    if (!library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0) ||
+    if (!library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0,
+                                    SETTINGS.librarySkipArticles != 0) ||
         !index.open(library::libraryIndexPath())) {
       LOG_ERR("HOME", "Cannot populate cover grid from library");
       return;
@@ -97,14 +99,6 @@ void HomeActivity::fillCoverGridFromLibrary() {
     if (index.ioFailed()) break;
     recentBooks.push_back(std::move(book));
   }
-}
-
-// Books whose cover could not be made this boot; not tried again on every
-// return to Home.
-static std::vector<std::string> gridCoverFailures;
-
-static bool gridCoverFailed(const std::string& path) {
-  return std::find(gridCoverFailures.begin(), gridCoverFailures.end(), path) != gridCoverFailures.end();
 }
 
 void HomeActivity::resolveGridCoverPaths() {
@@ -134,64 +128,6 @@ void HomeActivity::resolveGridCoverPaths() {
   }
 }
 
-void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect) {
-  if (gridCoverFailed(book.path)) {
-    book.coverBmpPath.clear();
-    return;
-  }
-  if (!book.coverBmpPath.empty() && Storage.exists(UITheme::getCoverThumbPath(book.coverBmpPath, height).c_str()))
-    return;
-
-  const auto showLoadingOnce = [&] {
-    if (showingLoading) return;
-    showingLoading = true;
-    popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
-    GUI.fillPopupProgress(renderer, popupRect, 0);
-  };
-
-  // Only one parser lives at a time; EPUB/XTC objects exceed the stack budget.
-  if (FsHelpers::hasReflowableBookExtension(book.path)) {
-    auto epub = makeUniqueNoThrow<Epub>(book.path, "/.crosspoint");
-    if (!epub) {
-      LOG_ERR("HOME", "OOM: cover EPUB");
-      return;
-    }
-    book.coverBmpPath = epub->getThumbBmpPath();
-    const auto thumbPath = epub->getThumbBmpPath(height);
-    if (Storage.exists(thumbPath.c_str())) return;
-
-    const bool isTextBook = Txt::isTxtOrMd(book.path);
-    const auto companionCover = isTextBook ? Txt::findCompanionCoverImage(book.path) : std::string();
-    if (isTextBook && companionCover.empty()) {
-      gridCoverFailures.push_back(book.path);
-      book.coverBmpPath.clear();
-      return;
-    }
-
-    showLoadingOnce();
-    if (isTextBook) {
-      epub->setupCacheDir();
-      if (Txt::convertCoverImageToBmp(companionCover, thumbPath, height)) return;
-    } else if (epub->generateThumbBmpFromSource(height)) {
-      return;
-    }
-  } else if (FsHelpers::hasXtcExtension(book.path)) {
-    auto xtc = makeUniqueNoThrow<Xtc>(book.path, "/.crosspoint");
-    if (!xtc) {
-      LOG_ERR("HOME", "OOM: cover XTC");
-      return;
-    }
-    book.coverBmpPath = xtc->getThumbBmpPath();
-    if (Storage.exists(xtc->getThumbBmpPath(height).c_str())) return;
-    if (xtc->load()) {
-      showLoadingOnce();
-      if (xtc->generateThumbBmp(height)) return;
-    }
-  }
-  gridCoverFailures.push_back(book.path);
-  book.coverBmpPath.clear();
-}
-
 bool HomeActivity::loadRecentCovers(int coverHeight) {
   recentsLoading = true;
   bool gridChanged = false;
@@ -205,7 +141,13 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
     const int thumbHeight = coverGridUi ? coverGridUi->thumbHeightFor() : coverHeight;
     if (coverGridUi) {
       const bool hadPath = !book.coverBmpPath.empty();
-      loadGridCover(book, thumbHeight, showingLoading, popupRect);
+      loadGridCover(book, thumbHeight, [&] {
+        if (showingLoading) return true;
+        showingLoading = true;
+        popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+        GUI.fillPopupProgress(renderer, popupRect, 0);
+        return true;
+      });
       gridChanged = gridChanged || showingLoading || hadPath != !book.coverBmpPath.empty();
       ++progress;
       if (showingLoading) GUI.fillPopupProgress(renderer, popupRect, progress * 100 / recentBooks.size());

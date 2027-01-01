@@ -3,6 +3,7 @@
 #include <BoardConfig.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
+#include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <LibraryBuilder.h>
@@ -10,9 +11,11 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <Utf8.h>
+#include <esp_random.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
@@ -21,16 +24,62 @@
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
+#include "components/media/cover-grid.h"
 #include "components/icons/headerIcons.h"
 #include "components/icons/listIcons.h"
 #include "components/icons/search32.h"
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
+#include "util/GridCover.h"
 
 namespace fui = freeink::ui;
 
 namespace {
 constexpr int SIDE_PADDING = 12;
+
+// Stands in for a missing cover: the title as big as fits, the author below,
+// and the same spine HomeCoverCache draws on real covers.
+void paintTitleCover(const GfxRenderer& renderer, const fui::Rect rect, const std::string& title,
+                     const std::string& author) {
+  constexpr int FONTS[] = {NOTOSANS_18_FONT_ID, NOTOSANS_16_FONT_ID, NOTOSANS_14_FONT_ID, NOTOSANS_12_FONT_ID,
+                           UI_10_FONT_ID};
+  constexpr int SPINE = 5;
+  constexpr int PADDING = 12;
+  constexpr auto BOLD = EpdFontFamily::BOLD;
+
+  renderer.fillRect(rect.x, rect.y, rect.width, rect.height, false);
+  renderer.drawRect(rect.x, rect.y, rect.width, rect.height);
+  renderer.fillRect(rect.x, rect.y, 3, rect.height);
+  renderer.fillRectDither(rect.x + 3, rect.y, 2, rect.height, Color::LightGray);
+
+  const int left = rect.x + SPINE + PADDING;
+  const int width = rect.width - SPINE - PADDING * 2;
+  const auto drawCentered = [&](const int font, const int y, const std::string& text, const EpdFontFamily::Style style) {
+    renderer.drawText(font, left + (width - renderer.getTextWidth(font, text.c_str(), style)) / 2, y, text.c_str(), true,
+                      style);
+  };
+
+  int bottom = rect.y + rect.height - PADDING;
+  if (!author.empty()) {
+    bottom -= renderer.getLineHeight(SMALL_FONT_ID);
+    drawCentered(SMALL_FONT_ID, bottom, renderer.truncatedText(SMALL_FONT_ID, author.c_str(), width),
+                 EpdFontFamily::REGULAR);
+    bottom -= PADDING;
+  }
+  const int top = rect.y + PADDING;
+  const int height = bottom - top;
+  const int font = FONTS[library::coverTitleSize(
+      title, static_cast<int>(std::size(FONTS)), width, height,
+      [&](const int size, const std::string& text) { return renderer.getTextWidth(FONTS[size], text.c_str(), BOLD); },
+      [&](const int size) { return renderer.getLineHeight(FONTS[size]); })];
+  const int lineHeight = renderer.getLineHeight(font);
+  const auto lines = renderer.wrappedText(font, title.c_str(), width, height / lineHeight, BOLD);
+  int y = top + (height - static_cast<int>(lines.size()) * lineHeight) / 2;
+  for (const auto& line : lines) {
+    drawCentered(font, y, line, BOLD);
+    y += lineHeight;
+  }
+}
 
 // Side clearance for the footer text in the panel's bottom corners.
 int bottomCornerClearance() {
@@ -74,7 +123,7 @@ const char* tabLabelFor(const int tab) {
 }  // namespace
 
 LibraryListActivity::LibraryListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-    : UiTabListActivity("Library", renderer, mappedInput, true) {
+    : UiTabListActivity("Library", renderer, mappedInput, true), coverPainter(renderer) {
   // Three short tab labels: a full-slot pill would stretch across a third of
   // the screen, so cap it at the label plus padding (slots stay put).
   tabPillMaxPad = 16;
@@ -88,28 +137,44 @@ void LibraryListActivity::onEnter() {
   // needs the card to itself.
   RenderLock lock(*this);
   UiTabListActivity::onEnter();
+  surpriseWait = esp_random();
   app.on(ACTION_SEARCH, &LibraryListActivity::searchActionTrampoline, this);
-  app.on(ACTION_REBUILD, &LibraryListActivity::rebuildActionTrampoline, this);
   app.on(ACTION_BACK, &LibraryListActivity::backActionTrampoline, this);
+  app.on(ACTION_PAGE, &LibraryListActivity::pageActionTrampoline, this);
+  app.on(
+      ACTION_SURPRISE,
+      [](const fui::ActionEvent&, void* user) { static_cast<LibraryListActivity*>(user)->surprise(); }, this);
+  app.on(
+      ACTION_SURPRISE_OPEN,
+      [](const fui::ActionEvent&, void* user) {
+        auto* self = static_cast<LibraryListActivity*>(user);
+        self->openBookByPath(std::string(self->surprisePath));
+      },
+      this);
 
   // Recent is backed by the resident store. Prune before opening the index so
   // its persistence write never overlaps the long-lived index reader.
   if (RECENT_BOOKS.pruneMissing()) RECENT_BOOKS.saveToFile();
 
   // Rebuild when the index is missing, invalid, or was built with the other
-  // metadata mode. Otherwise entering the screen stays instant.
+  // metadata or title-order mode. Otherwise entering the screen stays instant.
   const bool readMetadata = SETTINGS.libraryUseMetadata != 0;
-  const bool rebuildNeeded = library::isLibraryIndexDirty() || !index.open(library::libraryIndexPath()) ||
-                             index.header().metadataEnabled != readMetadata;
+  const bool skipArticles = SETTINGS.librarySkipArticles != 0;
+  const bool rebuildNeeded = library::isLibraryIndexDirty() || !openIndex() ||
+                             index.header().metadataEnabled != readMetadata || index.skipsArticles() != skipArticles;
   if (rebuildNeeded) {
     index.close();
     GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
     rebuildIndex();
-    if (!index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot open library index");
+    if (!openIndex()) LOG_ERR("LIB", "cannot open library index");
   }
   degraded = index.isOpen() && index.ranksDegraded();
   if (index.isOpen() && index.dedupDegraded()) {
     LOG_ERR("LIB", "index was built without duplicate detection");
+  }
+  if (degraded) {  // no title order to show, and no tabs to leave it by
+    activeTabIndex = RECENT_TAB;
+    sortOrder = orderForTab(RECENT_TAB, descendingTabs);
   }
   resolvePinned();
 
@@ -119,14 +184,22 @@ void LibraryListActivity::onEnter() {
   requestUpdate(true);
 }
 
+bool LibraryListActivity::openIndex() {
+  if (!index.open(library::libraryIndexPath())) return false;
+  index.loadIntoMemory();
+  return true;
+}
+
 void LibraryListActivity::onExit() {
   index.close();
   Activity::onExit();
 }
 
 bool LibraryListActivity::rebuildIndex() {
+  for (auto& saved : savedCovers) saved.pixels.reset();  // a book may have changed behind its path
   library::BuildStats stats;
-  const bool ok = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+  const bool ok = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0,
+                                             SETTINGS.librarySkipArticles != 0);
   if (!ok) {
     LOG_ERR("LIB", "index build failed");
     return false;
@@ -213,24 +286,26 @@ void LibraryListActivity::refreshOverlap() {
   std::sort(overlapRows, overlapRows + overlapCount);
 }
 
+bool LibraryListActivity::pathFor(const int entry, std::string& path) {
+  if (entry < pinnedCount()) {
+    const RecentBook* book = storeBook(entry);
+    if (!book) return false;
+    path = book->path;
+    return true;
+  }
+  if (!index.isOpen()) return false;
+  const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(entry)));
+  library::ClixRecord record{};
+  if (ordinal == 0xFFFF || !index.readRecord(ordinal, record) || !index.readPath(record, path)) {
+    LOG_ERR("LIB", "cannot resolve path for row %d", entry);
+    return false;
+  }
+  return true;
+}
+
 void LibraryListActivity::openSelectedBook() {
   std::string path;
-  if (selectedEntry() < pinnedCount()) {
-    const RecentBook* book = storeBook(selectedEntry());
-    if (!book) return;
-    path = book->path;
-  } else {
-    if (!index.isOpen()) return;
-    const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(selectedEntry())));
-    if (ordinal == 0xFFFF) return;
-
-    library::ClixRecord record{};
-    if (!index.readRecord(ordinal, record) || !index.readPath(record, path)) {
-      LOG_ERR("LIB", "cannot resolve path for row %d", selectedEntry());
-      return;
-    }
-  }
-  openBookByPath(path);
+  if (pathFor(selectedEntry(), path)) openBookByPath(path);
 }
 
 // Shared by row activation and the options menu: the reader screen this opens
@@ -348,7 +423,7 @@ void LibraryListActivity::promptRebuildIndex() {
   GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
   index.close();
   rebuildIndex();
-  if (!index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot open library index");
+  if (!openIndex()) LOG_ERR("LIB", "cannot open library index");
   resetAfterRebuild();
   requestUpdate(true);
 }
@@ -374,13 +449,13 @@ void LibraryListActivity::promptRemoveRecentBook(const std::string& path, const 
       makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_REMOVE_FROM_RECENTS), title);
   if (!confirmation) {
     LOG_ERR("LIB", "OOM: recent removal confirmation");
-    if (reopenIndex && !index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot reopen library index");
+    if (reopenIndex && !openIndex()) LOG_ERR("LIB", "cannot reopen library index");
     return;
   }
 
   startActivityForResult(std::move(confirmation), [this, path, reopenIndex](const ActivityResult& result) {
     swallowHeldReleases();
-    if (reopenIndex && !index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot reopen library index");
+    if (reopenIndex && !openIndex()) LOG_ERR("LIB", "cannot reopen library index");
     if (!result.isCancelled && RECENT_BOOKS.removeByPath(path)) {
       resolvePinned();
       closeRouting();
@@ -420,7 +495,7 @@ void LibraryListActivity::promptDeleteBookByPath(const std::string& path, const 
       makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_DELETE_ITEM_CONFIRM), title);
   if (!confirmation) {
     LOG_ERR("LIB", "OOM: delete confirmation");
-    if (!index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot reopen library index");
+    if (!openIndex()) LOG_ERR("LIB", "cannot reopen library index");
     return;
   }
 
@@ -438,7 +513,7 @@ void LibraryListActivity::promptDeleteBookByPath(const std::string& path, const 
         GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
         rebuildIndex();
       }
-      if (!index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot reopen library index");
+      if (!openIndex()) LOG_ERR("LIB", "cannot reopen library index");
       if (!result.isCancelled) {
         resetAfterRebuild();
       }
@@ -558,7 +633,21 @@ uint32_t LibraryListActivity::titleInitialFor(const int entry) {
   const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(entry)));
   library::ClixRecord record{};
   if (ordinal == 0xFFFF || !index.readRecord(ordinal, record)) return 0;
-  return library::foldedGroupInitial(std::string_view(record.fold, record.foldLen));
+  std::string_view key(record.fold, record.foldLen);
+  std::string title;
+  if (index.skipsArticles()) {
+    if (!index.readTitle(record, title) || title.empty()) index.readName(record, title);
+    key = library::titleSortKey(title, key);
+  }
+  return library::foldedGroupInitial(key);
+}
+
+uint32_t LibraryListActivity::pageInitialFor(const int entry) {
+  if (!isAuthorSort(sortOrder)) return titleInitialFor(entry);
+  std::string title;
+  std::string author;
+  rowTextFor(entry, title, author);
+  return library::authorGroupInitial(author);
 }
 
 bool LibraryListActivity::buildGroupStarts() {
@@ -642,6 +731,7 @@ void LibraryListActivity::restoreExpandedList() {
 void LibraryListActivity::applyFilter() {
   groupsCollapsed = false;
   groupCount = 0;
+  pageTabBooks = -1;
   filtered.reset();
   filteredCount = 0;
   filterFailed = false;
@@ -689,7 +779,12 @@ void LibraryListActivity::applyFilter() {
 // leave for home.
 void LibraryListActivity::handleBackAction() {
   auto& nav = activeNav();
-  if (!query.empty()) {
+  if (!surprisePath.empty()) {
+    RenderLock lock(*this);
+    app.clearTapFlash();
+    surprisePath.clear();
+    requestUpdate();
+  } else if (!query.empty()) {
     query.clear();
     applyFilter();
     nav.selected = 0;
@@ -712,10 +807,6 @@ void LibraryListActivity::searchActionTrampoline(const fui::ActionEvent&, void* 
 
 void LibraryListActivity::backActionTrampoline(const fui::ActionEvent&, void* user) {
   static_cast<LibraryListActivity*>(user)->handleBackAction();
-}
-
-void LibraryListActivity::rebuildActionTrampoline(const fui::ActionEvent&, void* user) {
-  static_cast<LibraryListActivity*>(user)->promptRebuildIndex();
 }
 
 // Title and author for one entry, read straight from the index. Only ever
@@ -761,7 +852,12 @@ bool LibraryListActivity::handleCustomInput() {
     return true;
   }
 
-  return false;
+  // Not through requestUpdate(): this pass must not draw.
+  if (coverWork && !coverStep && surprisePath.empty() && coverGridShown()) {
+    coverStep = true;
+    activityManager.requestUpdate(true);
+  }
+  return handleSurpriseInput();
 }
 
 bool LibraryListActivity::handleButtons() {
@@ -843,40 +939,367 @@ void LibraryListActivity::navigateButtons() {
   });
 }
 
+// One line per book. 44 px is the smallest row a finger hits reliably.
+int16_t LibraryListActivity::compactRowHeight(UiScreen& screen) const {
+  const int lineHeight = screen.target().lineHeight(screen.theme().bodyText.font);
+  return static_cast<int16_t>(std::max(44, lineHeight + 8));
+}
+
+void LibraryListActivity::buildPageTabs(UiScreen& screen) {
+  if (activeTabIndex == RECENT_TAB || !query.empty() || degraded || groupsCollapsed || !mappedInput.hasTouch()) return;
+  const fui::Rect body = screen.body();
+  const int books = bookRowCount();
+  const int16_t rowHeight = compactRowHeight(screen);
+  const int rowsPerScreen = body.height / rowHeight;
+
+  if (pageTabBooks != books || pageTabOrder != sortOrder || pageTabRows != rowsPerScreen) {
+    pageTabs = library::planPageTabs(books, rowsPerScreen, [this](const int row) { return pageInitialFor(row); });
+    for (int i = 0; i < pageTabs.count; i++) {
+      pageTabLabels[i] = library::pageTabLabel(pageInitialFor(pageTabs.firstRow(i)),
+                                               pageInitialFor(pageTabs.firstRow(i + 1) - 1));
+      sectionPage[i] = pageTabs.firstRow(i);
+    }
+    pageTabBooks = books;
+    pageTabOrder = sortOrder;
+    pageTabRows = rowsPerScreen;
+  }
+  if (pageTabs.count == 0) return;
+  sectionsShown = true;
+
+  // The nav counts rows; turn whatever moved it into whole pages of a section. The
+  // spare screen in the count keeps it from pulling a short last page back up.
+  auto& nav = activeNav();
+  if (nav.selected > books) nav.selected = books;
+  const bool follow = nav.followOnBuild.load();
+  const int before = std::clamp(nav.top, 0, books - 1);
+  nav.top = before;
+  fui::ListProps scroll;
+  nav.syncToProps(body, rowHeight, 0, books + rowsPerScreen, scroll, 1);
+  const int moved = nav.top - before;
+  if (follow) {
+    nav.top = pageTabs.pageStart(std::max(0, selectedEntry()));
+  } else {
+    const int pages = moved == 0 ? 0 : moved / rowsPerScreen + (moved % rowsPerScreen > 0) - (moved % rowsPerScreen < 0);
+    nav.top = pageTabs.turnPage(pageTabs.pageStart(before), pages);
+  }
+  const int current = pageTabs.tabForRow(nav.top);
+  sectionPage[current] = nav.top;
+
+  constexpr int16_t WIDTH = 72;
+  constexpr int16_t GAP = 4;
+  const int height = body.height / pageTabs.count;
+  for (int i = 0; i < pageTabs.count; i++) {
+    fui::ButtonProps button;
+    button.label = pageTabLabels[i].c_str();
+    button.action = ACTION_PAGE;
+    button.value = static_cast<int16_t>(i);
+    button.inputMask = fui::InputTouch;
+    button.text = screen.theme().bodyText;
+    button.text.align = fui::TextAlign::Center;
+    button.styles = fui::outlinedButtonStyles(screen.theme().listRowRadius);
+    button.styles.selected.background = fui::Paint::solid(fui::Color::Black);
+    button.styles.selected.foreground = fui::Paint::solid(fui::Color::White);
+    button.state = i == current ? fui::StateSelected : fui::StateNormal;
+    button.hitPadding = fui::Insets{GAP / 2, 0, GAP / 2, GAP};
+    fui::button(screen.frame(),
+                fui::Rect{static_cast<int16_t>(body.right() - WIDTH), static_cast<int16_t>(body.y + i * height), WIDTH,
+                          static_cast<int16_t>(height - GAP)},
+                button);
+  }
+  screen.insetContent(fui::Insets{0, WIDTH + GAP, 0, 0});
+}
+
+void LibraryListActivity::pageActionTrampoline(const fui::ActionEvent& event, void* user) {
+  auto* self = static_cast<LibraryListActivity*>(user);
+  if (event.value < 0 || event.value >= self->pageTabs.count) return;
+  self->app.clearTapFlash();
+  // Back to the page last seen there; a second tap goes to the section's top.
+  auto& nav = self->activeNav();
+  const bool again = self->pageTabs.tabForRow(nav.top) == event.value;
+  const int row = again ? self->pageTabs.firstRow(event.value) : self->sectionPage[event.value];
+  nav.selected = row + 1;
+  nav.top = row;
+  nav.followOnBuild = false;
+  self->requestUpdate();
+}
+
+const LibraryListActivity::SavedCover* LibraryListActivity::savedCover(const size_t slot) const {
+  for (const auto& saved : savedCovers) {
+    if (saved.pixels && saved.slot == slot && saved.inverted == display.isInverted() && saved.path == gridPaths[slot])
+      return &saved;
+  }
+  return nullptr;
+}
+
+std::string LibraryListActivity::coverFileFor(const std::string& path, const int height,
+                                              const std::function<bool()>& beforeSlowWork) {
+  if (path.empty()) return {};
+  RecentBook book;
+  book.path = path;
+  loadGridCover(book, height, beforeSlowWork);
+  if (book.coverBmpPath.empty()) return {};
+  auto file = UITheme::getCoverThumbPath(book.coverBmpPath, height);
+  // An empty file marks a book already known to have no cover.
+  HalFile thumb;
+  return Storage.openFileForRead("LIB", file, thumb) && thumb.fileSize() > 0 ? file : std::string();
+}
+
+void LibraryListActivity::surprise() {
+  RenderLock lock(*this);  // the render task reads the index and these strings
+  app.clearTapFlash();
+  const std::string previous = std::move(surprisePath);
+  surprisePath.clear();
+  library::ClixRecord record{};
+  // A few tries to avoid the same book twice and old news issues; a tiny library may still repeat.
+  for (int tries = 0; tries < 10; tries++) {
+    if (index.bookCount() == 0) break;
+    std::string path;
+    if (!index.readRecord(static_cast<uint16_t>(esp_random() % index.bookCount()), record) ||
+        !index.readPath(record, path)) {
+      continue;
+    }
+    surprisePath = std::move(path);
+    if (surprisePath != previous && surprisePath.rfind("/News/", 0) != 0) break;
+  }
+  if (!surprisePath.empty()) {
+    if (!index.readTitle(record, surpriseTitle) || surpriseTitle.empty()) index.readName(record, surpriseTitle);
+    if (!index.readAuthor(record, surpriseAuthor)) surpriseAuthor.clear();
+  }
+  requestUpdate();
+}
+
+void LibraryListActivity::buildSurprise(UiScreen& screen) {
+  const auto& theme = screen.theme();
+  constexpr int16_t MARGIN = 24;
+  constexpr int16_t BUTTON_HEIGHT = 64;
+  const fui::Rect body = screen.body();
+  auto title = theme.titleText;
+  title.align = fui::TextAlign::Center;
+  title.maxLines = 2;
+  auto author = theme.smallText;
+  author.align = fui::TextAlign::Center;
+
+  const auto width = static_cast<int16_t>(body.width - MARGIN * 2);
+  const auto left = static_cast<int16_t>(body.x + MARGIN);
+  const auto buttonY = static_cast<int16_t>(body.bottom() - BUTTON_HEIGHT);
+  const auto authorHeight = screen.target().lineHeight(author.font);
+  const auto authorY = static_cast<int16_t>(buttonY - MARGIN - authorHeight);
+  const auto titleHeight = static_cast<int16_t>(screen.target().lineHeight(title.font) * 2);
+  const auto titleY = static_cast<int16_t>(authorY - titleHeight - 4);
+  const auto coverY = static_cast<int16_t>(body.y + MARGIN);
+  const int coverHeight = std::min<int>(titleY - 12 - coverY, width * 3 / 2);
+  const int coverWidth = coverHeight * 2 / 3;
+  const fui::Rect cover{static_cast<int16_t>(body.x + (body.width - coverWidth) / 2), coverY,
+                        static_cast<int16_t>(coverWidth), static_cast<int16_t>(coverHeight)};
+
+  // Not on the cover itself: there it reads as the title of a book without cover art.
+  // Shown every time, even when the cover is ready: the line is part of the surprise.
+  constexpr StrId LINES[] = {StrId::STR_LIBRARY_SURPRISE_WAIT_1, StrId::STR_LIBRARY_SURPRISE_WAIT_2,
+                             StrId::STR_LIBRARY_SURPRISE_WAIT_3, StrId::STR_LIBRARY_SURPRISE_WAIT_4,
+                             StrId::STR_LIBRARY_SURPRISE_WAIT_5, StrId::STR_LIBRARY_SURPRISE_WAIT_6,
+                             StrId::STR_LIBRARY_SURPRISE_WAIT_7, StrId::STR_LIBRARY_SURPRISE_WAIT_8,
+                             StrId::STR_LIBRARY_SURPRISE_WAIT_9};
+  GUI.drawPopup(renderer, I18N.get(LINES[surpriseWait++ % std::size(LINES)]));
+  const bool reopen = !index.inMemory();
+  if (reopen) index.close();
+  const auto file = coverFileFor(surprisePath, coverHeight + 8, [] { return true; });
+  renderer.fillRect(body.x, body.y, body.width, body.height, false);  // take the popup away
+  if (reopen && !openIndex()) LOG_ERR("LIB", "cannot reopen library index");
+  if (file.empty()) {
+    paintTitleCover(renderer, cover, surpriseTitle, surpriseAuthor);
+  } else {
+    coverPainter.paint(cover, 0, file);
+  }
+  screen.target().text(fui::Rect{left, titleY, width, titleHeight}, surpriseTitle.c_str(), title);
+  screen.target().text(fui::Rect{left, authorY, width, authorHeight}, surpriseAuthor.c_str(), author);
+
+  const auto buttonWidth = static_cast<int16_t>((width - theme.spaceMd) / 2);
+  const auto drawButton = [&](const int column, const char* label, const fui::ActionId action) {
+    fui::ButtonProps button;
+    button.label = label;
+    button.action = action;
+    button.inputMask = fui::InputTouch;
+    button.text = theme.bodyText;
+    button.text.align = fui::TextAlign::Center;
+    button.styles = fui::outlinedButtonStyles(theme.listRowRadius);
+    fui::button(screen.frame(),
+                fui::Rect{static_cast<int16_t>(left + column * (buttonWidth + theme.spaceMd)), buttonY, buttonWidth,
+                          BUTTON_HEIGHT},
+                button);
+  };
+  drawButton(0, tr(STR_OPEN), ACTION_SURPRISE_OPEN);
+  drawButton(1, tr(STR_LIBRARY_SURPRISE_AGAIN), ACTION_SURPRISE);
+}
+
+// Back leaves, Confirm opens, page keys and swipes bring another book.
+bool LibraryListActivity::handleSurpriseInput() {
+  if (surprisePath.empty()) return false;
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    handleBackAction();
+  } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    openBookByPath(surprisePath);
+  } else if (UiAppHost::routeTouch(mappedInput, true)) {
+    // a button on the screen; its action has already run
+  } else if (mappedInput.wasSwipe() != MappedInputManager::SwipeDir::None ||
+             mappedInput.wasPressed(MappedInputManager::Button::NavNext) ||
+             mappedInput.wasPressed(MappedInputManager::Button::NavPrevious)) {
+    surprise();
+  }
+  return true;
+}
+
+void LibraryListActivity::paintGridCover(const fui::Rect rect, const size_t slot) {
+  if (const auto* saved = savedCover(slot)) {
+    if (renderer.copyBufferToRegion(rect.x, rect.y, rect.width, rect.height, saved->pixels.get(), saved->bytes)) return;
+  }
+  renderer.fillRect(rect.x, rect.y, rect.width, rect.height, false);  // no popup or old page in the saved copy
+  if (gridCovers[slot].empty()) {
+    paintTitleCover(renderer, rect, winTitles[slot], winAuthors[slot]);
+  } else {
+    coverPainter.paint(rect, slot, gridCovers[slot]);
+  }
+  if (gridPending[slot]) return;  // the real cover is still to come
+
+  // Oldest first out. About 7 KB each, and only where PSRAM has room.
+  auto& saved = savedCovers[nextSavedCover];
+  saved.bytes = renderer.getRegionByteSize(rect.x, rect.y, rect.width, rect.height);
+  saved.pixels = HalMemory::allocatePsram(saved.bytes);
+  if (!saved.pixels ||
+      !renderer.copyRegionToBuffer(rect.x, rect.y, rect.width, rect.height, saved.pixels.get(), saved.bytes)) {
+    saved.pixels.reset();
+    return;
+  }
+  saved.path = gridPaths[slot];
+  saved.slot = slot;
+  saved.inverted = display.isInverted();
+  nextSavedCover = (nextSavedCover + 1) % SAVED_COVERS;
+}
+
+void LibraryListActivity::buildCoverGrid(UiScreen& screen) {
+  const auto& theme = screen.theme();
+  const int count = bookRowCount();
+  const int slots = library::coverGridSlots(count);
+  screen.insetContent(fui::Insets{0, theme.spaceSm, 0, theme.spaceSm});
+  const fui::Rect body = screen.body();
+
+  fui::CoverGridProps grid;
+  grid.columns = library::COVER_GRID_COLUMNS;
+  grid.titleText = theme.smallText;
+  grid.titleText.maxLines = 1;
+  grid.labelGap = 6;
+  grid.gap = theme.spaceSm;
+  if (!fui::fitCoverGrid(body, library::COVER_GRID_PAGE, screen.target().lineHeight(grid.titleText.font), body.height,
+                         grid)) {
+    return;
+  }
+
+  // The nav scrolls by book; a page is always four, whatever the last list on this tab measured.
+  auto& nav = activeNav();
+  nav.drawnRows = library::COVER_GRID_PAGE;
+  nav.drawnCount = slots;
+  fui::ListProps scroll;
+  nav.syncToProps(body, static_cast<int16_t>(body.height / library::COVER_GRID_PAGE), 0, slots, scroll, 1);
+  const int top = library::coverGridTop(nav.top, selectedEntry());
+
+  const int shown = std::min(library::COVER_GRID_PAGE, count - top);
+  if (winTitles.size() < library::COVER_GRID_PAGE) winTitles.resize(library::COVER_GRID_PAGE);
+  if (winAuthors.size() < library::COVER_GRID_PAGE) winAuthors.resize(library::COVER_GRID_PAGE);
+  for (int i = 0; i < shown; i++) {
+    rowTextFor(top + i, winTitles[static_cast<size_t>(i)], winAuthors[static_cast<size_t>(i)]);
+    gridPaths[i].clear();
+    pathFor(top + i, gridPaths[i]);
+  }
+
+  // A few px of bleed, as on the home grid: the art is nudged right of its slot.
+  gridThumbHeight = grid.coverSize.height + 8;
+  const bool reopen = !index.inMemory();
+  if (reopen) index.close();  // making a cover opens files of its own
+  for (int i = 0; i < library::COVER_GRID_PAGE; i++) {
+    gridPending[i] = false;
+    gridCovers[i].clear();
+    if (i >= shown || savedCover(i)) continue;
+    gridCovers[i] = coverFileFor(gridPaths[i], gridThumbHeight, [&] {
+      gridPending[i] = true;
+      return false;
+    });
+  }
+  if (reopen && !openIndex()) LOG_ERR("LIB", "cannot reopen library index");
+  gridAhead.clear();
+  for (int entry = std::min(top + 2 * library::COVER_GRID_PAGE, count) - 1; entry >= top + shown; entry--) {
+    std::string path;
+    if (pathFor(entry, path)) gridAhead.push_back(std::move(path));  // taken from the back, so nearest last
+  }
+  coverWork = true;
+
+  grid.count = static_cast<uint16_t>(count);
+  grid.topIndex = static_cast<uint16_t>(top);
+  grid.selectedIndex = static_cast<int16_t>(ringPos() - 1);
+  grid.action = ACTION_ROW;
+  grid.inputMask = fui::InputTouch | fui::InputLongPress;
+  grid.selectionIndicator = fui::CoverGridSelectionIndicator::CoverFrame;
+  grid.selectedCoverFrameGap = 6;
+  grid.selectedCoverFrameWidth = 4;
+  grid.cellInset = fui::Insets{8, 0, 0, 0};
+  grid.cellStyles = theme.listRow;
+  grid.itemProviderUserData = this;
+  grid.itemProvider = [](const uint16_t entry, void* user) {
+    const auto& self = *static_cast<LibraryListActivity*>(user);
+    const auto slot = static_cast<size_t>(entry - self.gridTop);
+    return fui::coverGridItem(self.winTitles[slot].c_str(), entry);
+  };
+  grid.coverPainterUserData = this;
+  grid.coverPainter = [](fui::DrawTarget&, const fui::Rect rect, const fui::CoverGridItem&, const uint16_t entry,
+                         void* user) {
+    auto& self = *static_cast<LibraryListActivity*>(user);
+    const auto slot = static_cast<size_t>(entry - self.gridTop);
+    self.paintGridCover(rect, slot);
+    return true;
+  };
+  gridTop = top;
+  fui::coverGrid(screen.frame(), body, grid);
+  nav.onListRendered(static_cast<uint16_t>(top), library::COVER_GRID_PAGE, true);
+}
+
 void LibraryListActivity::buildRows(UiScreen& screen) {
   auto& nav = activeNav();
   const int count = listCount();
   const bool authorGrouped = isAuthorSort(sortOrder);
-  const bool grouped = !isRecentSort(sortOrder);
+  const bool compact = !groupsCollapsed;
 
   fui::ListProps props;
   props.count = static_cast<uint16_t>(count);
   props.action = ACTION_ROW;
   props.inputMask = fui::InputTouch | fui::InputLongPress;
   props.labelText = screen.theme().bodyText;
-  props.labelText.maxLines = 2;
-  // Breathing room between rows; the dense theme default packs the two-line
-  // rows edge-to-edge.
-  props.rowGap = std::max<int16_t>(screen.theme().listRowGap, 6);
+  props.labelText.maxLines = 1;
+  props.valueText = screen.theme().smallText;
+  props.rowGap = compact ? 0 : std::max<int16_t>(screen.theme().listRowGap, 6);
+  if (compact) props.rowHeight = compactRowHeight(screen);
   props.headerUnderline = false;
-  syncTabListViewport(screen, props);
+  if (sectionsShown) {  // buildPageTabs() already placed the viewport
+    props.topIndex = static_cast<uint16_t>(nav.top);
+    props.selectedIndex = static_cast<int16_t>(ringPos() - 1);
+    props.nav = &nav;
+  } else {
+    syncTabListViewport(screen, props);
+  }
+  if (activeTabIndex != RECENT_TAB) props.scrollIndicator = false;  // the page buttons show the position
+  if (compact) props.partialTrailingRow = false;  // whole rows only, so pages match their buttons
 
   // Keep one extra entry in the reusable window for a clipped trailing row.
   const size_t cap = static_cast<size_t>(nav.visibleRows > 0 ? nav.visibleRows : 1) + 1;
   if (winTitles.size() < cap) winTitles.resize(cap);
   if (winAuthors.size() < cap) winAuthors.resize(cap);
-  if (!groupsCollapsed && winHeaders.size() < cap) winHeaders.resize(cap);
   winItems.clear();
   if (winItems.capacity() < cap) winItems.reserve(cap);
 
   int rows = 0;
-  int headers = 0;
-  uint32_t previousInitial = 0;
-  std::string rowFile;
-  rowFile.reserve(128);
+  // Row insets plus the gap between title and author.
+  const int rowWidth = screen.body().width - 2 * (screen.theme().listInset + screen.theme().listSidePadding) - 12;
   // Capture this after syncTabListViewport(), which may clamp nav.top.
   const int windowStart = static_cast<int>(props.topIndex);
-  for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); entry++) {
+  const int windowEnd = sectionsShown ? pageTabs.pageEnd(windowStart) : count;
+  for (int entry = windowStart; entry < windowEnd && rows < static_cast<int>(cap); entry++) {
     std::string& title = winTitles[static_cast<size_t>(rows)];
     std::string& author = winAuthors[static_cast<size_t>(rows)];
     fui::ListItem item;
@@ -889,30 +1312,26 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
         formatInitialHeading(titleInitialFor(bookEntry), title);
       }
     } else {
-      if (!rowTextFor(entry, title, author, &rowFile)) continue;
-      uint32_t initial = 0;
-      bool startsGroup = false;
+      if (!rowTextFor(entry, title, author)) continue;
+      // The sorted field leads and gets the line; the other takes what is left.
       if (authorGrouped) {
-        startsGroup = rows == 0 || author != winAuthors[static_cast<size_t>(rows - 1)];
-      } else if (grouped) {
-        initial = titleInitialFor(entry);
-        startsGroup = rows == 0 || initial != previousInitial;
-        previousInitial = initial;
+        std::string heading;
+        formatAuthorHeading(author, heading);
+        author = std::move(title);
+        title = renderer.truncatedText(UI_12_FONT_ID, heading.c_str(), rowWidth / 2);
+      } else if (activeTabIndex != RECENT_TAB && query.empty() && index.skipsArticles()) {
+        title = library::shelfTitle(title);
       }
-      if (startsGroup) {
-        std::string& heading = winHeaders[static_cast<size_t>(headers++)];
-        if (authorGrouped)
-          formatAuthorHeading(author, heading);
-        else
-          formatInitialHeading(initial, heading);
-        item.sectionHeading = heading.c_str();
+      const int labelWidth =
+          screen.target().measureText(props.labelText.font, title.c_str(), props.labelText).width;
+      const int valueWidth = rowWidth - labelWidth;
+      if (!author.empty() && valueWidth >= 90) {
+        author = renderer.truncatedText(UI_10_FONT_ID, author.c_str(), valueWidth);
+        item.value = author.c_str();
       }
-      if (!authorGrouped && !author.empty()) item.subtitle = author.c_str();
     }
 
     item.label = title.c_str();
-    // Group headings stay bare; every book row gets its file-type icon.
-    if (!groupsCollapsed && !rowFile.empty()) item.icon = listIconFor(UITheme::getFileIcon(rowFile), 32);
     item.actionValue = static_cast<int16_t>(entry);
     winItems.push_back(item);
     rows++;
@@ -925,6 +1344,8 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
   configureSwipeDelete(screen, props);
 #endif
   screen.list(props);
+  // A swipe is always one page, however few books the section's last page has.
+  if (sectionsShown) nav.onListRendered(static_cast<uint16_t>(windowStart), pageTabs.rowsPerScreen, true);
 #if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
   const int next = nav.drawnRows;
   const auto body = screen.body();
@@ -979,14 +1400,14 @@ void LibraryListActivity::buildHeader(UiScreen& screen) {
     header.leadingIcon = fui::bitmapFromIcon(icon_header_back_32);
     header.leadingAction = ACTION_BACK;
   }
-  if (!degraded) {
-    // Keep both touch actions together on the right; button boards reach
-    // rebuild through the row options menu.
+  if (!degraded && surprisePath.empty()) {
+    // Keep both touch actions together on the right. Rebuild is in the row
+    // options menu and in Settings.
     header.trailingIcon = fui::bitmapFromIcon(icon_search_32);
     header.trailingAction = ACTION_SEARCH;
     if (mappedInput.hasTouch()) {
-      header.trailingAdjacentIcon = fui::bitmapFromIcon(icon_refresh_cw_32);
-      header.trailingAdjacentAction = ACTION_REBUILD;
+      header.trailingAdjacentIcon = fui::bitmapFromIcon(icon_dices_32);
+      header.trailingAdjacentAction = ACTION_SURPRISE;
     }
     // Vertical placement comes from applyHeaderStatus: buttons center on the
     // unified band.
@@ -1001,10 +1422,11 @@ void LibraryListActivity::buildHeader(UiScreen& screen) {
 }
 
 void LibraryListActivity::buildScreen(UiScreen& screen) {
+  sectionsShown = false;  // buildPageTabs() turns it on
   const auto& metrics = UITheme::getInstance().getMetrics();
   // The position readout owns the line above the hints; rows must not overlap
   // it.
-  constexpr int READOUT_GAP = 4;  // the list's fold sits just above the readout's line box
+  constexpr int READOUT_GAP = 1;  // the list's fold sits just above the readout's line box
   const int16_t readoutReserved = static_cast<int16_t>(renderer.getLineHeight(SMALL_FONT_ID) + READOUT_GAP);
   const Rect area = UITheme::getContentArea(renderer);
   const auto bottomInset = static_cast<int16_t>(renderer.getScreenHeight() - area.y - area.height);
@@ -1013,6 +1435,10 @@ void LibraryListActivity::buildScreen(UiScreen& screen) {
       fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
                   static_cast<int16_t>(bottomInset + metrics.buttonHintsHeight + readoutReserved), 0});
 
+  if (!surprisePath.empty()) {
+    buildSurprise(screen);
+    return;
+  }
   if (!degraded) buildTabBar(screen);
   if (bookRowCount() == 0) {
     const char* message = tr(STR_LIBRARY_NO_RESULTS);
@@ -1026,10 +1452,16 @@ void LibraryListActivity::buildScreen(UiScreen& screen) {
     screen.centeredText(message);
     return;
   }
+  if (coverGridShown()) {
+    buildCoverGrid(screen);
+    return;
+  }
+  buildPageTabs(screen);
   buildRows(screen);
 }
 
 // "12/69 books" at the bottom right: which book is selected, out of how many.
+// With section buttons it is the page within the section instead: "T-Y  2/3".
 //
 // NOT a page count. How many rows fit varies with the view (author headings
 // consume band height), so a page total grows and shrinks as you scroll. The
@@ -1041,7 +1473,16 @@ void LibraryListActivity::drawPositionReadout() const {
 
   char buf[32];
   const char* positionFormat = groupsCollapsed ? tr(STR_LIBRARY_GROUP_POSITION) : tr(STR_LIBRARY_POSITION);
-  snprintf(buf, sizeof(buf), positionFormat, selectedEntry() + 1, count);
+  if (sectionsShown) {
+    const int top = pageTabs.pageStart(tabNavs[static_cast<size_t>(activeTabIndex)].top);
+    const int tab = pageTabs.tabForRow(top);
+    const int rows = pageTabs.rowsPerScreen;
+    const int pages = (pageTabs.firstRow(tab + 1) - pageTabs.firstRow(tab) + rows - 1) / rows;
+    snprintf(buf, sizeof(buf), "%s  %d/%d", pageTabLabels[tab].c_str(), (top - pageTabs.firstRow(tab)) / rows + 1,
+             pages);
+  } else {
+    snprintf(buf, sizeof(buf), positionFormat, selectedEntry() + 1, count);
+  }
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int width = renderer.getTextWidth(SMALL_FONT_ID, buf);
   // Bottom-right of the viewable area, clear of the bezel and rounded corner.
@@ -1053,6 +1494,7 @@ void LibraryListActivity::drawPositionReadout() const {
 }
 
 const char* LibraryListActivity::headerTitle() const {
+  if (!surprisePath.empty()) return tr(STR_LIBRARY_SURPRISE);
   if (!headerSearchTitle.empty()) return headerSearchTitle.c_str();
   return degraded ? tr(STR_LIBRARY_TITLE_UNSORTED) : tr(STR_LIBRARY);
 }
@@ -1081,12 +1523,53 @@ void LibraryListActivity::drawHoldHelp() const {
 
 // OptionPopup is a self-contained modal: it owns the whole frame (hints
 // included) whenever it is up, mirroring the FileBrowser pattern.
+void LibraryListActivity::requestUpdate(const bool immediate) {
+  drawWanted = true;
+  UiTabListActivity::requestUpdate(immediate);
+}
+
+void LibraryListActivity::makeNextCover() {
+  std::string path;
+  const auto pending = std::find(std::begin(gridPending), std::end(gridPending), true);
+  const bool onPage = pending != std::end(gridPending);
+  if (onPage) {
+    *pending = false;
+    path = gridPaths[pending - std::begin(gridPending)];
+  } else if (!gridAhead.empty()) {
+    path = std::move(gridAhead.back());
+    gridAhead.pop_back();
+  }
+  const bool pageDone = onPage && std::find(pending, std::end(gridPending), true) == std::end(gridPending);
+  if (!path.empty()) {
+    const bool reopen = !index.inMemory();
+    if (reopen) index.close();
+    coverFileFor(path, gridThumbHeight, [] { return true; });
+    if (reopen && !openIndex()) LOG_ERR("LIB", "cannot reopen library index");
+  }
+  coverWork = !pageDone && (onPage || !gridAhead.empty());  // the redraw queues the next page again
+  if (pageDone) requestUpdate();
+}
+
 void LibraryListActivity::render(RenderLock&& lock) {
+  const bool step = coverStep;
+  // A screen that covered this one asks the manager for the redraw, not us.
+  if (!drawWanted.exchange(false) && step && activityManager.visit() == drawnVisit) {
+    makeNextCover();
+    coverStep = false;  // only now, or loop() queues the next cover ahead of waiting input
+    return;
+  }
+  if (step) coverStep = false;
+  drawnVisit = activityManager.visit();
   if (optionPopup.processRender(renderer, mappedInput)) return;
   UiTabListActivity::render(std::move(lock));
 }
 
 void LibraryListActivity::drawFooter() {
+  if (!surprisePath.empty()) {
+    const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_OPEN), "", tr(STR_LIBRARY_SURPRISE_AGAIN));
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    return;
+  }
   drawPositionReadout();
   drawHoldHelp();
 
