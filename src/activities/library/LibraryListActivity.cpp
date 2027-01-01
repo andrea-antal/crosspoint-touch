@@ -897,9 +897,26 @@ bool LibraryListActivity::handleButtons() {
 
 void LibraryListActivity::navigateButtons() {
   const int count = listCount();
+  // Touch picks the book, so in the Title list the buttons turn pages, like a swipe.
+  const bool turnsPages = activeTabIndex == TITLE_TAB && !groupsCollapsed && mappedInput.hasTouch();
   if (mappedInput.wasPressed(MappedInputManager::Button::NavNext) ||
       mappedInput.wasPressed(MappedInputManager::Button::NavPrevious)) {
-    navigationStartedOnTabs = tabsFocused();
+    navigationStartedOnTabs = tabsFocused() && !turnsPages;
+  }
+  // A hold that began on another tab keeps stepping tabs through Title.
+  if (turnsPages && !navigationStartedOnTabs) {
+    const auto turnPage = [this, count](const int direction) {
+      const int pageRows = activeNav().inputPageRows();
+      if (count <= pageRows) return;
+#if FREEINK_CAP_TOUCH
+      closeSwipeDelete();
+#endif
+      activeNav().requestScroll(direction * pageRows);
+      requestUpdate();
+    };
+    buttonNavigator.onNext([&turnPage] { turnPage(1); });
+    buttonNavigator.onPrevious([&turnPage] { turnPage(-1); });
+    return;
   }
   buttonNavigator.onNextPress([this, count] {
     if (count > 0) moveRingTo(ringPos() == count ? 1 : ringPos() + 1);
