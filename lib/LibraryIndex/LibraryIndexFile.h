@@ -3,10 +3,11 @@
 // Read side of the CLX1 index.
 //
 // Holds one open file handle and a few hundred bytes; nothing that scales with
-// the library stays resident. A page of rows is a handful of seeks, which is
+// the library stays resident unless loadIntoMemory() finds PSRAM for it. A page of rows is a handful of seeks, which is
 // what the fixed 128-byte record stride buys — record k is always at
 // recordStart + 128k, so no offset table has to be loaded to find it.
 
+#include <HalMemory.h>
 #include <HalStorage.h>
 
 #include <cstdint>
@@ -49,12 +50,17 @@ class LibraryIndexFile {
   // history without exposing stale sort/search keys to the browser.
   bool openForReconciliation(const char* path);
   void close();
+  // Copy the open index to PSRAM and release the card: a page of rows is about 80
+  // small reads otherwise. On false nothing changes and reads keep using the file.
+  bool loadIntoMemory();
+  bool inMemory() const { return memory != nullptr; }
   bool isOpen() const { return opened; }
   bool ioFailed() const { return readFailed; }
 
   const ClixHeader& header() const { return head; }
   uint16_t bookCount() const { return opened ? head.bookCount : 0; }
   bool ranksDegraded() const { return opened && (head.flags & CLIX_FLAG_RANKS_DEGRADED) != 0; }
+  bool skipsArticles() const { return opened && (head.flags & CLIX_FLAG_SKIPS_ARTICLES) != 0; }
   bool dedupDegraded() const { return opened && (head.flags & CLIX_FLAG_DEDUP_DEGRADED) != 0; }
 
   // Record ordinal of the row at display position `row` in `order`. Returns
@@ -95,6 +101,7 @@ class LibraryIndexFile {
   bool readBlobField(const ClixRecord& record, uint8_t field, std::string& out);
 
   HalFile file;
+  HalMemory::PsramBuffer memory;
   ClixHeader head{};
   bool opened = false;
   bool readFailed = false;

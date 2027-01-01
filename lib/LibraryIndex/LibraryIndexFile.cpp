@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "LibraryText.h"
 
@@ -45,11 +46,31 @@ bool LibraryIndexFile::openImpl(const char* path, const bool acceptStaleFold) {
 
 void LibraryIndexFile::close() {
   if (file.isOpen()) file.close();
+  memory.reset();
   opened = false;
+}
+
+bool LibraryIndexFile::loadIntoMemory() {
+  if (!opened) return false;  // at most about 1 MB, at the 4,096-book limit
+  auto buffer = HalMemory::allocatePsram(head.selfSize);
+  if (!buffer || !file.seekSet(0) || file.read(buffer.get(), head.selfSize) != static_cast<int>(head.selfSize)) {
+    return false;
+  }
+  memory = std::move(buffer);
+  file.close();
+  return true;
 }
 
 bool LibraryIndexFile::readAt(const uint32_t offset, void* dst, const size_t len) {
   if (!opened) return false;
+  if (memory) {
+    if (offset > head.selfSize || len > head.selfSize - offset) {
+      readFailed = true;
+      return false;
+    }
+    memcpy(dst, memory.get() + offset, len);
+    return true;
+  }
   // Every offset handed to this function comes from the header, and the header
   // was validated against the real file size, so a short read means the card
   // changed under us rather than a bad computation.

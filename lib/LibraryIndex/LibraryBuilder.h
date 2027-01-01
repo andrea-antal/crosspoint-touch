@@ -66,7 +66,8 @@ struct BuildStats {
 // book over its filename. It reads an existing cache when available; otherwise
 // it stops the normal EPUB parser at the end of <metadata>, before the manifest,
 // without building the reader's spine, TOC, CSS, or section caches.
-bool buildLibraryIndex(const char* rootPath, BuildStats& stats, bool readMetadata = false);
+// `skipArticles` orders titles by the word after a leading The/A/An.
+bool buildLibraryIndex(const char* rootPath, BuildStats& stats, bool readMetadata = false, bool skipArticles = false);
 
 // Live index path, shared by the builder and activity.
 const char* libraryIndexPath();

@@ -327,3 +327,32 @@ TEST(LibraryPath, RootDoesNotGainASecondSeparator) {
 TEST(LibraryPath, NestedFolderGetsOneSeparator) {
   EXPECT_EQ(library::joinLibraryPath("/Books", "book.epub"), "/Books/book.epub");
 }
+
+namespace {
+std::string shelfKey(const char* title) { return std::string(library::titleSortKey(title, library::fold(title))); }
+}  // namespace
+
+TEST(LeadingArticle, IsSkippedWhenSorting) {
+  EXPECT_EQ(shelfKey("The Lucky Egg"), "lucky egg");
+  EXPECT_EQ(shelfKey("the war of the worlds"), "war of the worlds");
+  EXPECT_EQ(shelfKey("A Tale of Two Cities"), "tale of two cities");
+  EXPECT_EQ(shelfKey("An Éluard Reader"), "eluard reader");
+  EXPECT_EQ(shelfKey("The 7 Habits"), "7 habits");
+}
+
+TEST(LeadingArticle, LookalikesStayPut) {
+  for (const char* title : {"The", "A", "The ", "Theory of Fun", "Anne of Green Gables", "A-Z of Birds", "A.I. Superpowers",
+                            "A & B", "Az arany ember", "Dune", ""}) {
+    EXPECT_EQ(shelfKey(title), library::fold(title)) << title;
+    EXPECT_EQ(library::shelfTitle(title), title);
+  }
+}
+
+TEST(LeadingArticle, MovesBehindTheTitleProper) {
+  EXPECT_EQ(library::shelfTitle("The Lucky Egg"), "Lucky Egg, The");
+  EXPECT_EQ(library::shelfTitle("the war of the worlds"), "War of the worlds, the");
+  EXPECT_EQ(library::shelfTitle("The Manual: A Philosopher's Guide"), "Manual, The: A Philosopher's Guide");
+  EXPECT_EQ(library::shelfTitle("The Left Hand Of Darkness (SF Masterworks)"),
+            "Left Hand Of Darkness, The (SF Masterworks)");
+  EXPECT_EQ(library::shelfTitle("The Éluard Reader"), "Éluard Reader, The");
+}

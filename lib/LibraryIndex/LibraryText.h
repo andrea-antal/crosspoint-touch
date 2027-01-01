@@ -54,6 +54,15 @@ std::string fold(std::string_view text);
 // number/non-letter. The Library renders 0 as its shared '#' group.
 uint32_t foldedGroupInitial(std::string_view folded);
 
+// Shelving by the first real word: "The Lucky Egg" goes under L. An English
+// "The", "A" or "An" counts only as a separate first word before another word, so
+// "A-Z of Birds" and "A.I." stay under A.
+//
+// titleSortKey: `folded` (the title's own fold) without that article.
+// shelfTitle: the title as such a shelf shows it, "Lucky Egg, The".
+std::string_view titleSortKey(std::string_view title, std::string_view folded);
+std::string shelfTitle(std::string_view title);
+
 // Tidy a person's name for DISPLAY, without reordering it.
 //
 // Drops bracketed spans ("George Sand [Sand, George]"), everything after a
@@ -113,5 +122,8 @@ bool matchesQuery(std::string_view haystack, std::string_view needle);
 // this card and wrong for some others, which is a limit worth stating rather than
 // hiding: a single word name simply keys on itself.
 std::string surnameKey(std::string_view displayAuthor);
+
+// foldedGroupInitial() of that key: the letter an author is shelved under.
+uint32_t authorGroupInitial(std::string_view displayAuthor);
 
 }  // namespace library

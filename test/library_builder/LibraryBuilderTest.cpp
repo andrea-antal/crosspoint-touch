@@ -320,6 +320,34 @@ TEST_F(LibraryBuilderTest, UnchangedRebuildReusesMetadataAndDoesNotReplaceIndex)
   EXPECT_EQ(fake::files[INDEX]->bytes, old);
 }
 
+TEST_F(LibraryBuilderTest, ArticleSettingReordersTitlesWithoutReadingBooksAgain) {
+  bookMetadata["/a.epub"] = {"The Lucky Egg", "Someone", true};
+  bookMetadata["/b.epub"] = {"Middlemarch", "Someone", true};
+  const auto firstTitle = [] {
+    LibraryIndexFile index;
+    ClixRecord record{};
+    std::string title;
+    EXPECT_TRUE(index.open(INDEX));
+    EXPECT_TRUE(index.readRecord(index.ordinalForRow(SortOrder::TitleAsc, 0), record));
+    EXPECT_TRUE(index.readTitle(record, title));
+    return std::make_pair(title, index.skipsArticles());
+  };
+  initial();
+  EXPECT_EQ(firstTitle(), std::make_pair(std::string("Middlemarch"), false));
+
+  fake::parses = 0;
+  ASSERT_TRUE(buildLibraryIndex("/", stats, true, true));
+  EXPECT_TRUE(stats.indexReplaced);
+  EXPECT_EQ(firstTitle(), std::make_pair(std::string("The Lucky Egg"), true));
+
+  ASSERT_TRUE(buildLibraryIndex("/", stats, true, true));
+  EXPECT_FALSE(stats.indexReplaced);
+
+  ASSERT_TRUE(buildLibraryIndex("/", stats, true, false));
+  EXPECT_EQ(firstTitle(), std::make_pair(std::string("Middlemarch"), false));
+  EXPECT_EQ(fake::parses, 0u);
+}
+
 TEST_F(LibraryBuilderTest, FolderHeavyUnchangedReconciliationIoScalesLinearly) {
   const auto measure = [this](const unsigned count) {
     fake::reset();

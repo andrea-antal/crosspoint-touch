@@ -3,6 +3,7 @@
 #include <Utf8.h>
 
 #include <algorithm>
+#include <cctype>
 
 namespace library {
 
@@ -229,6 +230,35 @@ uint32_t foldedGroupInitial(const std::string_view folded) {
   return isUnicodeLetter(cp) ? cp : 0;
 }
 
+// Length of a leading English article, 0 when there is none to skip.
+static size_t leadingArticle(const std::string_view title) {
+  for (const std::string_view article : {"the", "an", "a"}) {
+    if (title.size() < article.size() + 2 || title[article.size()] != ' ') continue;
+    const auto next = static_cast<unsigned char>(title[article.size() + 1]);
+    if (next < 0x80 && !std::isalnum(next)) continue;
+    if (std::equal(article.begin(), article.end(), title.begin(),
+                   [](const char a, const char b) { return a == (b | 0x20); })) {
+      return article.size();
+    }
+  }
+  return 0;
+}
+
+std::string_view titleSortKey(const std::string_view title, const std::string_view folded) {
+  const size_t article = leadingArticle(title);
+  return article > 0 && folded.size() > article ? folded.substr(article + 1) : folded;
+}
+
+std::string shelfTitle(const std::string_view title) {
+  const size_t article = leadingArticle(title);
+  if (article == 0) return std::string(title);
+  std::string out(title.substr(article + 1));
+  if (out[0] >= 'a' && out[0] <= 'z') out[0] = static_cast<char>(out[0] - 'a' + 'A');
+  size_t end = out.size();
+  for (const char* subtitle : {":", ";", " (", " [", " - "}) end = std::min(end, out.find(subtitle));
+  return out.insert(end, ", " + std::string(title.substr(0, article)));
+}
+
 std::string cleanPersonName(const std::string_view author) {
   std::string out;
   out.reserve(author.size());
@@ -396,6 +426,10 @@ std::string surnameKey(const std::string_view displayAuthor) {
   key.push_back(' ');
   key.append(folded.substr(0, sep));
   return key;
+}
+
+uint32_t authorGroupInitial(const std::string_view displayAuthor) {
+  return foldedGroupInitial(surnameKey(displayAuthor));
 }
 
 }  // namespace library

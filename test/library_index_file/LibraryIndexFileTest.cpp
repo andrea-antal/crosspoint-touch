@@ -222,3 +222,44 @@ TEST(LibraryIndexFile, RejectsFolderRecordBeyondFolderBlob) {
   std::string path;
   EXPECT_FALSE(index.readPath(record, path));
 }
+
+TEST(LibraryIndexFile, InMemoryReadsMatchTheFileAndStayInBounds) {
+  library::ClixHeader header{};
+  std::memcpy(header.magic, library::CLIX_MAGIC, sizeof(header.magic));
+  header.formatVersion = library::CLIX_FORMAT_VERSION;
+  header.foldVersion = library::CLIX_FOLD_VERSION;
+  header.bookCount = 1;
+  const auto blob = makeBlob(42, {'x', 0, 0, 0});
+  library::layoutSections(header, 0, blob.size());
+  std::vector<uint8_t> bytes(header.selfSize, 0);
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  library::ClixRecord stored{};
+  stored.nameLen = 1;
+  std::memcpy(bytes.data() + library::recordOffset(header, 0), &stored, sizeof(stored));
+  std::memcpy(bytes.data() + header.nameStart, blob.data(), blob.size());
+
+  for (const bool available : {true, false}) {
+    HalMemory::available = available;
+    Storage.setFile("/library.clx", bytes);
+    library::LibraryIndexFile index;
+    ASSERT_TRUE(index.open("/library.clx"));
+    EXPECT_EQ(index.loadIntoMemory(), available);
+    EXPECT_EQ(index.inMemory(), available);
+    if (available) Storage.clearFile();  // nothing may touch the card any more
+
+    library::ClixRecord record{};
+    std::string name;
+    uint64_t hash = 0;
+    ASSERT_TRUE(index.readRecord(0, record));
+    EXPECT_TRUE(index.readName(record, name));
+    EXPECT_EQ(name, "x");
+    EXPECT_TRUE(index.readPathHash(record, hash));
+    EXPECT_EQ(hash, 42u);
+    EXPECT_FALSE(index.ioFailed());
+
+    index.close();
+    EXPECT_FALSE(index.inMemory());
+    EXPECT_FALSE(index.readRecord(0, record));
+  }
+  HalMemory::available = true;
+}

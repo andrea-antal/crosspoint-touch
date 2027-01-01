@@ -58,6 +58,7 @@ inline uint64_t clixPathHash(const char* data, const size_t len) {
 enum ClixFlags : uint8_t {
   CLIX_FLAG_RANKS_DEGRADED = 1 << 0,
   CLIX_FLAG_DEDUP_DEGRADED = 1 << 1,
+  CLIX_FLAG_SKIPS_ARTICLES = 1 << 2,  // title order ignores a leading The/A/An
 };
 
 enum ClixMetadataStatus : uint8_t {

@@ -288,6 +288,7 @@ struct WalkState {
   bool dedupDegraded = false;
   bool failed = false;
   bool readMetadata = false;
+  bool skipArticles = false;
   LibraryIndexFile* previous = nullptr;
   BuildStats* stats = nullptr;
   uint16_t enriched = 0;
@@ -1051,7 +1052,8 @@ bool emitIndex(const char* folderStagePath, WalkState& st, const uint16_t* order
   if (!outBuffer.flush()) ioFailed = true;
 
   header.flags =
-      (stats.ranksDegraded ? CLIX_FLAG_RANKS_DEGRADED : 0) | (stats.dedupDegraded ? CLIX_FLAG_DEDUP_DEGRADED : 0);
+      (stats.ranksDegraded ? CLIX_FLAG_RANKS_DEGRADED : 0) | (stats.dedupDegraded ? CLIX_FLAG_DEDUP_DEGRADED : 0) |
+      (st.skipArticles ? CLIX_FLAG_SKIPS_ARTICLES : 0);
 
   if (!out.seekSet(0)) {
     ioFailed = true;
@@ -1123,7 +1125,8 @@ bool markLibraryIndexDirty() {
 
 bool isLibraryIndexDirty() { return dirtyInMemory || Storage.exists(DIRTY_PATH); }
 
-bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readMetadata) {
+bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readMetadata,
+                       const bool skipArticles) {
   const uint32_t startMs = millis();
   uint32_t serviceUnits = 0;
   stats = BuildStats{};
@@ -1203,6 +1206,7 @@ bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readM
   st.prior = priorList.get();
   st.priorCount = priorList ? priorCount : 0;
   st.readMetadata = readMetadata;
+  st.skipArticles = skipArticles;
   st.previous = previous.isOpen() ? &previous : nullptr;
   st.stats = &stats;
 
@@ -1246,7 +1250,7 @@ bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readM
   stats.unchanged = st.reused;
   stats.enriched = st.enriched;
 
-  if (previous.isOpen() && st.books == priorCount && st.reused == priorCount && stats.metadataReused == priorCount &&
+  if (previous.isOpen() && previous.skipsArticles() == skipArticles && st.books == priorCount && st.reused == priorCount && stats.metadataReused == priorCount &&
       st.unreadableSkipped == 0) {
     previous.close();
     Storage.remove(STAGE_PATH);
@@ -1399,7 +1403,27 @@ bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readM
           return false;
         }
         memset(keys[i].key, 0, sizeof(keys[i].key));
-        memcpy(keys[i].key, r.fold, std::min<size_t>(r.foldLen, sizeof(keys[i].key)));
+        std::string_view key(r.fold, std::min<size_t>(r.foldLen, CLIX_FOLD_BYTES));
+        if (skipArticles) {
+          // The fold cannot tell "A Tale" from "A-Z", so ask the title as written.
+          uint8_t titleLen = 0;
+          char start[8] = {};
+          bool readOk = stage.seekSet(offset + offsetof(StagedEntry, titleLen)) && stage.read(&titleLen, 1) == 1;
+          if (readOk) {
+            const size_t from = titleLen > 0 ? offsetof(StagedEntry, title) : offsetof(StagedEntry, name);
+            readOk = stage.seekSet(offset + from) && stage.read(start, sizeof(start)) == static_cast<int>(sizeof(start));
+          }
+          if (!readOk) {
+            LOG_ERR("LIBIDX", "title sort: stage read failed at %u", static_cast<unsigned>(offset));
+            stage.close();
+            Storage.remove(STAGE_PATH);
+            Storage.remove(folderStagePath.c_str());
+            return false;
+          }
+          const size_t length = std::min<size_t>(titleLen > 0 ? titleLen : r.nameLen, sizeof(start));
+          key = titleSortKey(std::string_view(start, length), key);
+        }
+        memcpy(keys[i].key, key.data(), std::min(key.size(), sizeof(keys[i].key)));
         keys[i].ordinal = i;
       }
       if (!stage.close()) {
