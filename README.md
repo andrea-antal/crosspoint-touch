@@ -1,5 +1,15 @@
 # CrossPoint Reader
 
+> **This is a personal fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)**, based on version 2.1.0. It changes the Library on my Xteink X4 Pro, and that is the only device I have tested it on. There are no ready-made downloads and no promise of support. For the real project, go to CrossPoint.
+>
+> What is different:
+>
+> - **Page buttons:** six buttons jump straight to a section of the Title or Author list.
+> - **Recent as covers:** four covers to a page, with swipe paging. Books without a cover get one made from their title.
+> - **Title sort:** "The", "A" and "An" can be ignored, with a switch in Settings.
+> - **Surprise Me:** shows a random book to open, or to swap for another.
+> - **Speed:** lists are read from memory, and covers are prepared while you look at the page.
+
 [![Fund contributors](https://img.shields.io/badge/%F0%9F%91%91_Fund_contributors-royalty.dev-BB953A?style=for-the-badge&labelColor=1a1a1a)](https://app.royalty.dev/crosspoint-reader/crosspoint-reader)
 
 CrossPoint is open-source e-reader firmware - community-built, fully hackable, free forever. It's maintained by a growing community of developers and readers who believe your device should do what you want - not what a manufacturer decided for you.
