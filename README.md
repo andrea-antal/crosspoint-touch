@@ -11,7 +11,7 @@
 - **Page buttons:** up to six large buttons jump through the Title and Author lists.
 - **Cover grid:** Recent shows four covers at a time. Swipe for more. A book without a cover gets one made from its title.
 - **Surprise Me:** tap the dice for a random book. While you wait, the reader is "Consulting the oracle..." or "Arguing with the bookstore owner...".
-- **Smarter title sort:** "The Time Machine" goes under T for Time. You can turn this off in Settings.
+- **Smarter title sort:** "The Secret Garden" goes under S, not T. You can turn this off in Settings.
 - **Less waiting:** lists load from memory, and covers fill in after the page appears.
 
 Everything else works as it does in CrossPoint. See its [User Guide](./USER_GUIDE.md).
