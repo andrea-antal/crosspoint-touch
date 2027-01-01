@@ -326,15 +326,16 @@ void LibraryListActivity::activateIndex(const int index) {
   }
 }
 
-// Row long-press prompts delete wherever grouping does not own the gesture:
-// an active search is already a flat list the reader narrowed down on purpose
-// ("find it, hold it, delete it"). Unfiltered Title/Author lists keep
-// collapse-to-groups. The Recent shelf always opens the row options menu.
+// Button-only devices: a hold prompts delete wherever grouping does not own the
+// gesture, such as an active search. Unfiltered Title/Author lists collapse to
+// groups, because there are no page buttons to hold instead.
 bool LibraryListActivity::deleteEligible() const { return !groupsCollapsed && (!query.empty() || !groupable()); }
 
+// On touch devices, and on the Recent shelf everywhere, holding a book opens its
+// options menu. The page buttons own collapse-to-groups there.
 void LibraryListActivity::onRowLongPress(const int index) {
-  if (isRecentSort(sortOrder)) {
-    showRecentBookOptions(index);
+  if (isRecentSort(sortOrder) || (mappedInput.hasTouch() && !groupsCollapsed)) {
+    showBookOptions(index);
   } else if (deleteEligible()) {
     promptDeleteBook(index);
   } else if (!groupsCollapsed && groupable()) {
@@ -344,10 +345,10 @@ void LibraryListActivity::onRowLongPress(const int index) {
   }
 }
 
-// Recent-shelf long-press menu (button hold and touch long-press). The first
-// rows may come from RecentBooksStore; the rest are index rows sorted by
-// modification time. Only store rows can be removed from recents.
-void LibraryListActivity::showRecentBookOptions(const int entry) {
+// Book long-press menu (button hold and touch long-press). On the Recent shelf
+// the first rows may come from RecentBooksStore; all others are index rows.
+// Only store rows can be removed from recents.
+void LibraryListActivity::showBookOptions(const int entry) {
   if (entry < 0 || entry >= listCount()) return;
 
   std::string path;
@@ -365,7 +366,7 @@ void LibraryListActivity::showRecentBookOptions(const int entry) {
     std::string author;
     if (ordinal == 0xFFFF || !index.readRecord(ordinal, record) || !index.readPath(record, path) ||
         !rowTextFor(entry, title, author)) {
-      LOG_ERR("LIB", "cannot resolve Recent row %d", entry);
+      LOG_ERR("LIB", "cannot resolve options row %d", entry);
       return;
     }
   }
@@ -871,14 +872,8 @@ bool LibraryListActivity::handleButtons() {
   if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, LONG_PRESS_MS)) {
     if (tabsFocused()) {
       if (!degraded) toggleSortDirection();
-    } else if (isRecentSort(sortOrder)) {
-      showRecentBookOptions(selectedEntry());
-    } else if (deleteEligible()) {
-      if (count > 0) promptDeleteBook(selectedEntry());
-    } else if (!groupsCollapsed && groupable()) {
-      collapseGroups(selectedEntry());
-    } else {
-      activateIndex(selectedEntry());
+    } else if (count > 0) {
+      onRowLongPress(selectedEntry());
     }
     return true;
   }
@@ -993,7 +988,7 @@ void LibraryListActivity::buildPageTabs(UiScreen& screen) {
     button.label = pageTabLabels[i].c_str();
     button.action = ACTION_PAGE;
     button.value = static_cast<int16_t>(i);
-    button.inputMask = fui::InputTouch;
+    button.inputMask = fui::InputTouch | fui::InputLongPress;
     button.text = screen.theme().bodyText;
     button.text.align = fui::TextAlign::Center;
     button.styles = fui::outlinedButtonStyles(screen.theme().listRowRadius);
@@ -1013,6 +1008,13 @@ void LibraryListActivity::pageActionTrampoline(const fui::ActionEvent& event, vo
   auto* self = static_cast<LibraryListActivity*>(user);
   if (event.value < 0 || event.value >= self->pageTabs.count) return;
   self->app.clearTapFlash();
+  if (event.longPress) {
+#if FREEINK_CAP_TOUCH
+    self->closeSwipeDelete();
+#endif
+    self->collapseGroups(self->pageTabs.firstRow(event.value));
+    return;
+  }
   // Back to the page last seen there; a second tap goes to the section's top.
   auto& nav = self->activeNav();
   const bool again = self->pageTabs.tabForRow(nav.top) == event.value;

@@ -93,11 +93,11 @@ class LibraryListActivity final : public UiTabListActivity {
   void openBookByPath(const std::string& path);
   void promptRebuildIndex();
   void resetAfterRebuild();
-  // Recent-row long-press menu: open / remove from recents / delete / rebuild.
-  void showRecentBookOptions(int entry);
+  // Book long-press menu: open / remove from recents / delete / rebuild.
+  void showBookOptions(int entry);
   void promptRemoveRecentBook(const std::string& path, const std::string& title);
-  // Long-press delete owns the gesture where grouping does not apply: the
-  // Recent sort, degraded lists, and any active search result.
+  // Button-only devices: hold deletes where grouping does not apply (degraded
+  // lists and any active search result).
   bool deleteEligible() const;
   // Resolves the row's path and title, then confirms via promptDeleteBookByPath.
   void promptDeleteBook(int entry);
@@ -266,7 +266,7 @@ class LibraryListActivity final : public UiTabListActivity {
   bool lockNextConfirmRelease = false;
   bool lockNextBackRelease = false;
 
-  // Row options modal (Recent long-press menu); owned here so it outlives the
+  // Row options modal (book long-press menu); owned here so it outlives the
   // touch event that opened it.
   OptionPopup optionPopup;
 };
